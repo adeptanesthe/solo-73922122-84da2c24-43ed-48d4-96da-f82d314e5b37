@@ -649,6 +649,241 @@ def linearity_check(c: Client) -> None:
           "150 期后重放 PERF-P001 仍返回首次原回执")
 
 
+# --------------------------------------------------------------------------- #
+# /api/summary 快路径：晚申购口径、单快照读、线性读量
+# --------------------------------------------------------------------------- #
+
+class CountingConn:
+    """包装 sqlite3.Connection：统计每次查询实际取回的行数与取数方式。
+
+    本项目的汇总查询均为全表扫描（期表走 seq 索引排序、赎回全表、水位全表），
+    因此「取回行数」即「SQLite 扫过的账目行数」（不计索引定位）。
+    """
+
+    def __init__(self, conn):
+        self._conn = conn
+        self.total = 0
+        self.per_query: list[tuple[str, int, str]] = []  # (sql 摘要, 行数, 取数方式)
+
+    def _add(self, sql: str, n: int, mode: str) -> None:
+        self.total += n
+        self.per_query.append((" ".join(sql.split())[:64], n, mode))
+
+    def execute(self, sql, params=()):
+        return _CountingCursor(self._conn.execute(sql, params), self, sql)
+
+
+class _CountingCursor:
+    def __init__(self, cur, counter: CountingConn, sql: str):
+        self._cur = cur
+        self._counter = counter
+        self._sql = sql
+
+    def fetchall(self):
+        rows = self._cur.fetchall()
+        self._counter._add(self._sql, len(rows), "fetchall")
+        return rows
+
+    def fetchone(self):
+        row = self._cur.fetchone()
+        self._counter._add(self._sql, 1 if row is not None else 0, "fetchone")
+        return row
+
+    def __iter__(self):
+        n = 0
+        for row in self._cur:
+            n += 1
+            yield row
+        self._counter._add(self._sql, n, "stream")
+
+
+def summary_fastpath_checks(c: Client) -> None:
+    print("\n[6] /api/summary 快路径：晚申购口径、查账中途赎回、长账本读量")
+    import app.config as cfg
+    import app.db as dbmod
+    import app.ledger as led
+
+    original_db = os.environ["LEDGER_DB"]
+
+    # ---- 6a 晚申购：每份累计费只用申购后已结期推算（HTTP 全链路） ----
+    c.post("/api/subscriptions", {"batch_id": "LATE-E1", "shares": 10, "nav": 100})
+    c.post("/api/settlements", {"period": "LATE-P1", "nav": 130})
+    c.post("/api/settlements", {"period": "LATE-P2", "nav": 125})  # 未超水位，零费期
+    c.post("/api/subscriptions", {"batch_id": "LATE-B2", "shares": 7, "nav": 120})  # 晚申购
+    c.post("/api/settlements", {"period": "LATE-P3", "nav": 140})
+    c.post("/api/settlements", {"period": "LATE-P4", "nav": 135})  # 零费期
+
+    s, summ, _ = c.get("/api/summary")
+    check(s == 200, "GET /api/summary 200")
+    b2 = next(b for b in summ["batches"] if b["batch_id"] == "LATE-B2")
+    check(F(b2["cumulative_fee_per_share"]) == Fraction(4, 1) and b2["hwm"] == 140,
+          "晚申购 LATE-B2：每份累计费=(140-120)/5=4，申购前的 P1/P2 不计",
+          f"got {b2['cumulative_fee_per_share']} hwm={b2['hwm']}")
+    b1 = next(b for b in summ["batches"] if b["batch_id"] == "LATE-E1")
+    check(F(b1["cumulative_fee_per_share"]) == Fraction(8, 1) and b1["hwm"] == 140,
+          "早申购 LATE-E1：每份累计费=(140-100)/5=8（水位只升不降的伸缩和）")
+
+    # 清仓批：全部赎回后仍按同口径显示每份累计费（含精确分数）
+    c.post("/api/subscriptions", {"batch_id": "LATE-B3", "shares": 4, "nav": 139})
+    c.post("/api/settlements", {"period": "LATE-P5", "nav": 150})
+    s, red_b3, _ = c.post("/api/redemptions",
+                          {"batch_id": "LATE-B3", "shares": 4, "exit_nav": 155})
+    check(s == 200 and red_b3["remaining_shares"] == 0
+          and F(red_b3["cumulative_fee"]) == Fraction(44, 5),
+          "LATE-B3 清仓：回执累计费 4×11/5 = 44/5（精确分数）",
+          f"got {red_b3.get('cumulative_fee')}")
+
+    s, summ2, _ = c.get("/api/summary")
+    b3 = next(b for b in summ2["batches"] if b["batch_id"] == "LATE-B3")
+    check(b3["remaining_shares"] == 0
+          and F(b3["cumulative_fee_per_share"]) == Fraction(11, 5) and b3["hwm"] == 150,
+          "清仓批 LATE-B3 同口径显示：每份累计费=(150-139)/5=11/5、余量 0",
+          f"got {b3['cumulative_fee_per_share']} hwm={b3['hwm']}")
+    b2b = next(b for b in summ2["batches"] if b["batch_id"] == "LATE-B2")
+    check(F(b2b["cumulative_fee_per_share"]) == Fraction(6, 1),
+          "LATE-P5 后 LATE-B2 每份累计费=(150-120)/5=6（仍不含申购前的期）")
+    fl = summ2["fee_ledger"]
+    check(fl["reconciled"] is True and F(fl["reconciliation_diff"]) == 0,
+          "晚申购+清仓批场景全局勾稽差额为 0", f"{fl}")
+
+    # ---- 6b 查账中途赎回：同一读事务看到同一份已提交账面，写不被阻塞 ----
+    snap_db = Path(tempfile.mkdtemp(prefix="fee-snap-")) / "snap.db"
+    cfg.DB_PATH = str(snap_db)
+    dbmod.init_db()
+    with dbmod.write_tx() as w:
+        led.subscribe(w, "SNAP-B1", 100, 100)
+        led.settle(w, "SNAP-P1", 110)
+        led.settle(w, "SNAP-P2", 120)
+
+    reader = dbmod.connect()
+    reader.execute("BEGIN DEFERRED")
+    snap1 = led.summary(reader)  # 第一条读语句建立快照
+    # 查账进行期间，另一连接照常入账：申购 + 结费 + 赎回各一笔。
+    with dbmod.write_tx() as w:
+        led.subscribe(w, "SNAP-B2", 5, 118)
+    with dbmod.write_tx() as w:
+        led.settle(w, "SNAP-P3", 125)
+    with dbmod.write_tx() as w:
+        led.redeem(w, "SNAP-B1", 40, 130)
+    snap2 = led.summary(reader)  # 同一读事务再汇总一次
+    check(snap2 == snap1,
+          "查账中途有申购/结费/赎回归账：读事务内两次汇总逐字一致（同一份已提交账面）")
+    check(snap1["counts"] == {"batches": 1, "settled_periods": 2,
+                              "redemptions": 0, "water_level_accounts": 1},
+          "快照内计数保持入账前状态", f"{snap1['counts']}")
+    reader.execute("COMMIT")
+    reader.close()
+
+    with dbmod.read_tx() as rc:
+        snap3 = led.summary(rc)
+    check(snap3["counts"]["batches"] == 2 and snap3["counts"]["settled_periods"] == 3
+          and snap3["counts"]["redemptions"] == 1,
+          "读事务提交后重新查账：三笔新入账全部可见", f"{snap3['counts']}")
+    check(snap3["fee_ledger"]["reconciled"] is True
+          and F(snap3["fee_ledger"]["reconciliation_diff"]) == 0,
+          "查账中途赎回后新快照勾稽差额仍为 0")
+    rb1 = next(b for b in snap3["batches"] if b["batch_id"] == "SNAP-B1")
+    check(rb1["remaining_shares"] == 60
+          and F(rb1["redeemed_fee_total"]) == Fraction(200, 1),
+          "新快照中 SNAP-B1 余量 60、已赎回费 40×(2+2+1)=200（含 P3）",
+          f"got {rb1['redeemed_fee_total']}")
+
+    # ---- 6c 长账本读量：扫描行数 = B+P+R+W，随三者之和线性增长 ----
+    lin_db = Path(tempfile.mkdtemp(prefix="fee-lin-")) / "lin.db"
+    cfg.DB_PATH = str(lin_db)
+    dbmod.init_db()
+
+    n_batches, n_periods, redeem_every = 40, 300, 3
+    remaining: dict[str, int] = {}
+    conn = dbmod.connect()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        nav = 100
+        period_no = 0
+        n_redeems = 0
+
+        def seed_book(periods: int) -> None:
+            nonlocal nav, period_no, n_redeems
+            for _ in range(periods):
+                period_no += 1
+                nav += (-3 if period_no % 4 == 0 else 2)  # 上下波动，含零费期
+                led.settle(conn, f"LIN-P{period_no:04d}", nav)
+                if period_no % redeem_every == 0:
+                    bid = f"LIN-B{(period_no // redeem_every) % n_batches:03d}"
+                    if remaining[bid] > 0:
+                        led.redeem(conn, bid, 1, nav + 5)
+                        remaining[bid] -= 1
+                        n_redeems += 1
+
+        for i in range(n_batches):
+            bid = f"LIN-B{i:03d}"
+            led.subscribe(conn, bid, 20, 95 + (i % 11))
+            remaining[bid] = 20
+        seed_book(n_periods)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+    def measure() -> tuple[int, list[tuple[str, int, str]], dict]:
+        rc = dbmod.connect()
+        rc.execute("BEGIN DEFERRED")
+        counter = CountingConn(rc)
+        result = led.summary(counter)
+        rc.execute("COMMIT")
+        rc.close()
+        return counter.total, counter.per_query, result
+
+    rows1, queries1, summ1 = measure()
+    w1 = summ1["counts"]["water_level_accounts"]
+    n_redeems_1 = n_redeems
+    check(len(queries1) == 4,
+          "汇总只发 4 条查询（批/期/赎回/水位各一），无逐批查询",
+          f"queries={queries1}")
+    check(all(mode == "stream" for sql, _n, mode in queries1
+              if "FROM periods" in sql or "FROM redemptions" in sql),
+          "期表与赎回表按游标流式读取（额外内存不随期数/赎回笔数增长）",
+          f"{queries1}")
+    bound1 = n_batches + n_periods + n_redeems_1 + w1 + 8
+    check(rows1 <= bound1,
+          f"读量 {rows1} 行 ≤ B+P+R+W+8 = {bound1}（旧逐批重放约为 B×P={n_batches*n_periods} 行）",
+          f"rows={rows1}")
+    check(summ1["counts"]["batches"] == n_batches
+          and summ1["counts"]["settled_periods"] == n_periods
+          and summ1["counts"]["redemptions"] == n_redeems_1,
+          "长账本计数正确", f"{summ1['counts']}")
+    check(summ1["fee_ledger"]["reconciled"] is True
+          and F(summ1["fee_ledger"]["reconciliation_diff"]) == 0,
+          "长账本勾稽差额为 0")
+
+    # 追加 300 期 + 100 笔赎回：读量增量必须恰好等于新增行数（线性，而非 B×P）。
+    conn = dbmod.connect()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        seed_book(n_periods)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+    rows2, _q2, summ2 = measure()
+    w2 = summ2["counts"]["water_level_accounts"]
+    added_periods = n_periods
+    added_redeems = n_redeems - n_redeems_1
+    expected_delta = added_periods + added_redeems + (w2 - w1)
+    check(rows2 - rows1 == expected_delta,
+          f"追加 {added_periods} 期 + {added_redeems} 笔赎回后，读量增量 "
+          f"{rows2 - rows1} == 新增行数 {expected_delta}（严格线性）",
+          f"rows1={rows1} rows2={rows2}")
+    print(f"        长账本读量：B={n_batches} P={n_periods} R={n_redeems_1} W={w1} → rows={rows1}；"
+          f"期/赎回翻倍后 → rows={rows2}（Δ={rows2-rows1}）")
+
+    cfg.DB_PATH = original_db
+
+
 def main() -> int:
     structural_checks()
     server = start_server()
@@ -659,6 +894,7 @@ def main() -> int:
         random_differential(c)
         collision_regression(c)
         linearity_check(c)
+        summary_fastpath_checks(c)
     finally:
         server.should_exit = True
         time.sleep(0.3)

@@ -193,11 +193,8 @@ def create_redemption(
     summary="批次台账：余量、当前水位、每份累计费、已赎回费与已实现扣费损益",
 )
 def get_batches() -> dict[str, Any]:
-    conn = db.read_conn()
-    try:
+    with db.read_tx() as conn:
         return {"batches": ledger.list_batches(conn)}
-    finally:
-        conn.close()
 
 
 @app.get(
@@ -243,11 +240,10 @@ def get_events(limit: int = 200) -> dict[str, Any]:
 @app.get(
     "/api/summary",
     tags=["账目"],
-    summary="扣费前后损益对比 + 费账勾稽（勾稽差额应为 0）",
+    summary="扣费前后损益对比 + 费账勾稽（单快照线性扫账，勾稽差额应为 0）",
 )
 def get_summary() -> dict[str, Any]:
-    conn = db.read_conn()
-    try:
+    # 同一读事务 = 同一份已提交账面；WAL 下查账不阻塞申购/结费/赎回归账。
+    # 扫账行数随 批数+已结期数+赎回笔数 线性增长（见 ledger._stream_book）。
+    with db.read_tx() as conn:
         return ledger.summary(conn)
-    finally:
-        conn.close()

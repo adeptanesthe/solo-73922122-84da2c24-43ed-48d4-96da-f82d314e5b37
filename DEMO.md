@@ -101,12 +101,15 @@ POST /api/settlements   { "period": "F-P1", "nav": 101 }
 
 ## 8. 扣费前后对比与勾稽
 
-`GET /api/summary`：
+`GET /api/summary`（单快照线性扫账：一次响应取自同一份已提交账面，
+查账期间申购/结费/赎回照常入账；扫账行数随 批数+已结期数+赎回笔数 线性增长）：
 
 - `realized_comparison`：费前损益 / 已赎回份额累计费 / 扣费后损益；
 - `fee_ledger`：结费计费总额 = 已赎回归属费 + 剩余份额应计费，
   `reconciled=true`、`reconciliation_diff=0/1`；
-- `water_levels`：当前各水位聚合份额。
+- `water_levels`：当前各水位聚合份额；
+- `batches`：每批当前水位与每份累计费（以申购净值为初始高水位，
+  只用申购后已结期推算；清仓批同口径显示）。
 
 > 命令行等价动线见 `scripts/demo.sh`（带时间戳 ID，可反复运行），
 > 一次完整实测输出存档在 `DEMO_OUTPUT.txt`。

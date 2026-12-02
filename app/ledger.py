@@ -15,6 +15,28 @@ events.seq 是全局入账序号。申购 / 结费 / 赎回都先落 events，�
 nav > hwm 时：按该水位聚合份额计算总额费，删除旧水位行，把全部被跨越水位
 合并抬升到 nav 行。结费读写的水位账目数 = 不同水位值的数量，与每个水位下
 的批次数无关。
+
+汇总快路径（GET /api/summary、GET /api/batches）
+------------------------------------------------
+每批每份累计费不再逐期重放，而用高水位费的可伸缩恒等式：
+
+    水位只升不降 ⇒ 各期「每份费 = 水位抬升量 / 5」之和
+                 = (最终水位 − 申购净值) / 5
+                 = (max(申购净值, 申购后已结期最高净值) − 申购净值) / 5
+
+与 _replay_batch_fee 的逐期重放在精确分数下完全等价（含清仓批：仍按
+「申购后全部已结期」口径显示）。因此汇总只需单次线性扫账：
+
+- batches 全表一次（B 行）；
+- periods 按 seq 倒序流式扫描（P 行），与按 sub_seq 倒序的批次归并，
+  求每批「申购后已结期最高净值」，同时累计各期实际结费合计；
+- redemptions 流式扫描（R 行），按批聚合赎回回执里的累计费 / 扣费损益；
+- water_levels 全表一次（W 行，W ≤ B+P）。
+
+SQLite 扫过的账目行数 = B + P + R + W，随批数、已结期数、赎回笔数之和
+线性增长（不计索引定位）；期与赎回均按游标流式处理，除每批聚合与返回
+结果外只用 O(1) 额外内存。整个汇总在同一读事务（db.read_tx）内完成，
+即同一份已提交账面；WAL 下读事务不阻塞申购 / 结费 / 赎回归账。
 """
 
 from __future__ import annotations
@@ -451,43 +473,156 @@ def redeem(conn, batch_id: str, shares: int, exit_nav: int) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
-# 查询与对比汇总
+# 查询与对比汇总：单次线性扫账
 # --------------------------------------------------------------------------- #
 
-def list_batches(conn) -> list[dict[str, Any]]:
-    rows = conn.execute("SELECT * FROM batches ORDER BY sub_seq ASC").fetchall()
-    out: list[dict[str, Any]] = []
-    for r in rows:
-        b = dict(r)
-        cum_fps, _bd, hwm_now, _scanned = _replay_batch_fee(conn, r, before_seq=_ALL_SEQ)
-        # 用精确分数求和，避免 SQL 浮点。
-        fee_sum = Fraction(0, 1)
-        for rr in conn.execute(
-            "SELECT cum_fee_num, cum_fee_den, net_pnl_num, net_pnl_den, shares FROM redemptions WHERE batch_id=?",
-            (b["batch_id"],),
-        ).fetchall():
-            fee_sum += Fraction(int(rr["cum_fee_num"]), int(rr["cum_fee_den"]))
-        net_sum = Fraction(0, 1)
-        for rr in conn.execute(
-            "SELECT net_pnl_num, net_pnl_den FROM redemptions WHERE batch_id=?", (b["batch_id"],)
-        ).fetchall():
-            net_sum += Fraction(int(rr["net_pnl_num"]), int(rr["net_pnl_den"]))
-        out.append(
+def _stream_book(conn) -> dict[str, Any]:
+    """一次线性扫账，返回批次台账与全局汇总所需的全部聚合。
+
+    调用方须保证整个调用处于同一读事务（路由层用 db.read_tx），即所有
+    扫描落在同一份已提交账面上。
+
+    扫描行数 = B（批）+ P（已结期）+ R（赎回）+ W（水位账户，W ≤ B+P），
+    与 B×P 无关；periods / redemptions 均按游标流式处理，除每批聚合与
+    返回结果外只用 O(1) 额外内存。
+    """
+    batch_rows = conn.execute(
+        """
+        SELECT batch_id, sub_nav, initial_shares, remaining_shares, sub_seq, created_at
+        FROM batches ORDER BY sub_seq ASC
+        """
+    ).fetchall()
+
+    # --- 流式扫描已结期（seq 倒序）：累计实际结费合计 / 期数 / 最新净值，
+    #     并与按 sub_seq 倒序的批次归并，求每批「申购后已结期最高净值」。
+    #     归并正确性：某批在「首个 seq 小于其 sub_seq 的期」处定稿，此时
+    #     running_max 恰好是 sub_seq 之后各期净值的最高值（两序列之间不可能
+    #     再有别的期，否则该期会更早触发定稿）。 ---
+    desc_batches = sorted(batch_rows, key=lambda r: int(r["sub_seq"]), reverse=True)
+    n_desc = len(desc_batches)
+    bi = 0
+    max_nav_after: dict[str, int] = {}  # 仅记录存在申购后已结期的批
+    running_max: int | None = None
+    fees_charged_total = Fraction(0, 1)
+    period_count = 0
+    latest_nav: int | None = None
+
+    for p in conn.execute(
+        "SELECT seq, nav, total_fee_num, total_fee_den FROM periods ORDER BY seq DESC"
+    ):
+        pseq = int(p["seq"])
+        nav = int(p["nav"])
+        while bi < n_desc and int(desc_batches[bi]["sub_seq"]) > pseq:
+            if running_max is not None:
+                max_nav_after[desc_batches[bi]["batch_id"]] = running_max
+            bi += 1
+        running_max = nav if running_max is None else max(running_max, nav)
+        fees_charged_total += Fraction(int(p["total_fee_num"]), int(p["total_fee_den"]))
+        period_count += 1
+        if latest_nav is None:
+            latest_nav = nav
+    # 申购早于所有已结期的批：全部期都适用。
+    while bi < n_desc:
+        if running_max is not None:
+            max_nav_after[desc_batches[bi]["batch_id"]] = running_max
+        bi += 1
+
+    # --- 流式扫描赎回回执：按批聚合累计费 / 扣费损益，同时累计全局口径。 ---
+    fee_by_batch: dict[str, Fraction] = {}
+    net_by_batch: dict[str, Fraction] = {}
+    redemption_count = 0
+    total_redeemed_shares = 0
+    total_exit_proceeds = 0  # 整数分
+    gross_realized = Fraction(0, 1)
+    fees_on_redeemed = Fraction(0, 1)
+
+    for r in conn.execute(
+        """
+        SELECT batch_id, shares, exit_nav,
+               cum_fee_num, cum_fee_den, gross_pnl_num, gross_pnl_den,
+               net_pnl_num, net_pnl_den
+        FROM redemptions
+        """
+    ):
+        redemption_count += 1
+        shares = int(r["shares"])
+        total_redeemed_shares += shares
+        total_exit_proceeds += shares * int(r["exit_nav"])
+        fee = Fraction(int(r["cum_fee_num"]), int(r["cum_fee_den"]))
+        gross = Fraction(int(r["gross_pnl_num"]), int(r["gross_pnl_den"]))
+        net = Fraction(int(r["net_pnl_num"]), int(r["net_pnl_den"]))
+        gross_realized += gross
+        fees_on_redeemed += fee
+        bid = r["batch_id"]
+        fee_by_batch[bid] = fee_by_batch.get(bid, Fraction(0, 1)) + fee
+        net_by_batch[bid] = net_by_batch.get(bid, Fraction(0, 1)) + net
+
+    water_rows = conn.execute(
+        "SELECT hwm, shares FROM water_levels ORDER BY hwm ASC"
+    ).fetchall()
+
+    # --- 按批装配（内存中 O(B)）：每份累计费 = (max(申购净值, 申购后最高净值)
+    #     − 申购净值) / 5，与逐期重放严格等价；清仓批同口径显示。 ---
+    batches_out: list[dict[str, Any]] = []
+    total_subscribed_shares = 0
+    total_subscription_cost = 0  # 整数分
+    remaining_shares_total = 0
+    fees_on_remaining = Fraction(0, 1)
+    mtm_gross = Fraction(0, 1)
+
+    for row in batch_rows:
+        bid = row["batch_id"]
+        sub_nav = int(row["sub_nav"])
+        initial = int(row["initial_shares"])
+        remaining = int(row["remaining_shares"])
+        top = max_nav_after.get(bid)
+        hwm_now = sub_nav if top is None or top < sub_nav else top
+        cum_fps = Fraction(hwm_now - sub_nav, _FEE_DEN)
+        fee_sum = fee_by_batch.get(bid, Fraction(0, 1))
+        net_sum = net_by_batch.get(bid, Fraction(0, 1))
+        batches_out.append(
             {
-                "batch_id": b["batch_id"],
-                "sub_seq": b["sub_seq"],
-                "sub_nav": b["sub_nav"],
-                "initial_shares": b["initial_shares"],
-                "remaining_shares": b["remaining_shares"],
-                "redeemed_shares": b["initial_shares"] - b["remaining_shares"],
+                "batch_id": bid,
+                "sub_seq": int(row["sub_seq"]),
+                "sub_nav": sub_nav,
+                "initial_shares": initial,
+                "remaining_shares": remaining,
+                "redeemed_shares": initial - remaining,
                 "hwm": hwm_now,
                 "cumulative_fee_per_share": frac_obj(cum_fps),
                 "redeemed_fee_total": frac_obj(fee_sum),
                 "realized_net_pnl": frac_obj(net_sum),
-                "created_at": b["created_at"],
+                "created_at": row["created_at"],
             }
         )
-    return out
+        total_subscribed_shares += initial
+        total_subscription_cost += initial * sub_nav
+        remaining_shares_total += remaining
+        fees_on_remaining += Fraction(remaining, 1) * cum_fps
+        if latest_nav is not None:
+            mtm_gross += Fraction(remaining * (latest_nav - sub_nav), 1)
+
+    return {
+        "batches": batches_out,
+        "period_count": period_count,
+        "latest_period_nav": latest_nav,
+        "fees_charged_total": fees_charged_total,
+        "redemption_count": redemption_count,
+        "total_redeemed_shares": total_redeemed_shares,
+        "total_exit_proceeds": total_exit_proceeds,
+        "gross_realized": gross_realized,
+        "fees_on_redeemed": fees_on_redeemed,
+        "water_rows": water_rows,
+        "total_subscribed_shares": total_subscribed_shares,
+        "total_subscription_cost": total_subscription_cost,
+        "remaining_shares_total": remaining_shares_total,
+        "fees_on_remaining": fees_on_remaining,
+        "mtm_gross": mtm_gross,
+    }
+
+
+def list_batches(conn) -> list[dict[str, Any]]:
+    return _stream_book(conn)["batches"]
 
 
 def list_periods(conn) -> list[dict[str, Any]]:
@@ -518,66 +653,45 @@ def list_events(conn, limit: int = 200) -> list[dict[str, Any]]:
 
 
 def summary(conn) -> dict[str, Any]:
-    """扣费前后损益对比 + 费账勾稽（精确分数，差额应为 0）。"""
-    batches = list_batches(conn)
-    period_rows = conn.execute("SELECT * FROM periods ORDER BY seq ASC").fetchall()
-    redemption_rows = conn.execute("SELECT * FROM redemptions ORDER BY seq ASC").fetchall()
-    water_rows = conn.execute("SELECT hwm, shares FROM water_levels ORDER BY hwm").fetchall()
+    """扣费前后损益对比 + 费账勾稽（精确分数，差额应为 0）。
 
-    total_subscribed_shares = sum(b["initial_shares"] for b in batches)
-    total_subscription_cost = Fraction(
-        sum(b["initial_shares"] * b["sub_nav"] for b in batches), 1
-    )
-    total_redeemed_shares = sum(int(r["shares"]) for r in redemption_rows)
-    total_exit_proceeds = Fraction(
-        sum(int(r["shares"]) * int(r["exit_nav"]) for r in redemption_rows), 1
-    )
+    单次线性扫账（见 _stream_book）：SQLite 扫过的账目行数随
+    批数 + 已结期数 + 赎回笔数之和线性增长；调用方保证同一读事务，
+    即整份响应来自同一份已提交账面。
+    """
+    book = _stream_book(conn)
+    batches = book["batches"]
+    water_rows = book["water_rows"]
 
-    gross_realized = sum(
-        (Fraction(int(r["gross_pnl_num"]), int(r["gross_pnl_den"])) for r in redemption_rows),
-        Fraction(0, 1),
-    )
-    fees_on_redeemed = sum(
-        (Fraction(int(r["cum_fee_num"]), int(r["cum_fee_den"])) for r in redemption_rows),
-        Fraction(0, 1),
-    )
+    total_subscription_cost = Fraction(book["total_subscription_cost"], 1)
+    total_exit_proceeds = Fraction(book["total_exit_proceeds"], 1)
+
+    gross_realized = book["gross_realized"]
+    fees_on_redeemed = book["fees_on_redeemed"]
     net_realized = gross_realized - fees_on_redeemed
 
-    fees_charged_total = sum(
-        (Fraction(int(p["total_fee_num"]), int(p["total_fee_den"])) for p in period_rows),
-        Fraction(0, 1),
-    )
+    fees_charged_total = book["fees_charged_total"]
+    fees_on_remaining = book["fees_on_remaining"]
 
-    remaining_shares_total = sum(b["remaining_shares"] for b in batches)
-    fees_on_remaining = Fraction(0, 1)
-    for b in batches:
-        if b["remaining_shares"] > 0:
-            # list_batches 已算过每份累计费；这里直接按批次行重放一次保持独立。
-            row = conn.execute("SELECT * FROM batches WHERE batch_id=?", (b["batch_id"],)).fetchone()
-            cum_fps, _, _, _ = _replay_batch_fee(conn, row, before_seq=_ALL_SEQ)
-            fees_on_remaining += Fraction(b["remaining_shares"], 1) * cum_fps
-
+    # 勾稽：各期实际结费合计 −（赎回回执累计费合计 + 剩余份额按批累计费）。
     reconciliation_diff = fees_charged_total - (fees_on_redeemed + fees_on_remaining)
 
-    latest_nav = int(period_rows[-1]["nav"]) if period_rows else None
-    mtm_gross = Fraction(0, 1)
-    if latest_nav is not None:
-        for b in batches:
-            mtm_gross += Fraction(b["remaining_shares"] * (latest_nav - b["sub_nav"]), 1)
+    latest_nav = book["latest_period_nav"]
+    mtm_gross = book["mtm_gross"]
     mtm_net = mtm_gross - fees_on_remaining
 
     return {
         "unit": "金额单位：分（精确分数）；净值单位：费前每份整数分",
         "counts": {
             "batches": len(batches),
-            "settled_periods": len(period_rows),
-            "redemptions": len(redemption_rows),
+            "settled_periods": book["period_count"],
+            "redemptions": book["redemption_count"],
             "water_level_accounts": len(water_rows),
         },
         "shares": {
-            "total_subscribed": total_subscribed_shares,
-            "total_redeemed": total_redeemed_shares,
-            "remaining": remaining_shares_total,
+            "total_subscribed": book["total_subscribed_shares"],
+            "total_redeemed": book["total_redeemed_shares"],
+            "remaining": book["remaining_shares_total"],
         },
         "subscription_cost": _frac_fields(total_subscription_cost),
         "exit_proceeds": _frac_fields(total_exit_proceeds),

@@ -137,6 +137,30 @@ def read_conn() -> sqlite3.Connection:
 
 
 @contextmanager
+def read_tx() -> Iterator[sqlite3.Connection]:
+    """只读快照事务：整个事务内的所有查询看到同一份已提交账面。
+
+    WAL 模式下，DEFERRED 读事务不持有写锁，申购 / 结费 / 赎回的写事务
+    （BEGIN IMMEDIATE，见 write_tx）在查账进行期间仍可正常入账；
+    读事务看到的始终是它第一条读语句时的已提交快照。
+    """
+    conn = connect()
+    try:
+        conn.execute("BEGIN DEFERRED")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+    finally:
+        conn.close()
+
+
+@contextmanager
 def write_tx() -> Iterator[sqlite3.Connection]:
     """串行化写事务：BEGIN IMMEDIATE 立即拿写锁，异常回滚。"""
     with _WRITE_LOCK:

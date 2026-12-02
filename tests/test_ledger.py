@@ -129,3 +129,111 @@ def test_validation(client):
                        json={"batch_id": "X", "shares": 0, "nav": 100}).status_code == 422
     assert client.post("/api/redemptions",
                        json={"batch_id": "missing", "shares": 1, "exit_nav": 100}).status_code == 404
+
+
+def test_summary_late_subscription_and_cleared_batch(client):
+    """晚申购只用申购后已结期推算每份累计费；清仓批同口径显示。"""
+    client.post("/api/subscriptions", json={"batch_id": "S-E1", "shares": 10, "nav": 100})
+    client.post("/api/settlements", json={"period": "S-P1", "nav": 130})
+    client.post("/api/subscriptions", json={"batch_id": "S-LATE", "shares": 7, "nav": 120})
+    client.post("/api/settlements", json={"period": "S-P2", "nav": 140})
+    client.post("/api/subscriptions", json={"batch_id": "S-CLR", "shares": 4, "nav": 139})
+    client.post("/api/settlements", json={"period": "S-P3", "nav": 150})
+    r = client.post("/api/redemptions",
+                    json={"batch_id": "S-CLR", "shares": 4, "exit_nav": 155})
+    assert frac(r.json()["cumulative_fee"]) == Fraction(44, 5)
+
+    summary = client.get("/api/summary").json()
+    late = next(b for b in summary["batches"] if b["batch_id"] == "S-LATE")
+    assert frac(late["cumulative_fee_per_share"]) == Fraction(6)  # (150-120)/5，P1 不计
+    assert late["hwm"] == 150
+    cleared = next(b for b in summary["batches"] if b["batch_id"] == "S-CLR")
+    assert cleared["remaining_shares"] == 0
+    assert frac(cleared["cumulative_fee_per_share"]) == Fraction(11, 5)  # (150-139)/5
+    assert summary["fee_ledger"]["reconciled"] is True
+    assert frac(summary["fee_ledger"]["reconciliation_diff"]) == 0
+
+
+def test_summary_snapshot_and_linear_reads(client):
+    """单快照读（查账中途赎回不影响本次响应、写不阻塞）+ 线性读量。"""
+    import app.config as cfg
+    import app.db as dbmod
+    import app.ledger as led
+
+    original = cfg.DB_PATH
+    tmp_db = Path(tempfile.mkdtemp(prefix="fee-ledger-snap-")) / "snap.db"
+    cfg.DB_PATH = str(tmp_db)
+    try:
+        dbmod.init_db()
+        with dbmod.write_tx() as w:
+            led.subscribe(w, "PY-B1", 100, 100)
+            led.settle(w, "PY-P1", 110)
+            led.settle(w, "PY-P2", 120)
+
+        # 读事务建立快照后，另一连接照常入账（申购/结费/赎回各一笔）。
+        reader = dbmod.connect()
+        reader.execute("BEGIN DEFERRED")
+        snap1 = led.summary(reader)
+        with dbmod.write_tx() as w:
+            led.subscribe(w, "PY-B2", 5, 118)
+        with dbmod.write_tx() as w:
+            led.settle(w, "PY-P3", 125)
+        with dbmod.write_tx() as w:
+            led.redeem(w, "PY-B1", 40, 130)
+        snap2 = led.summary(reader)
+        assert snap1 == snap2, "同一读事务内两次汇总必须逐字一致"
+        assert snap1["counts"]["redemptions"] == 0
+        reader.execute("COMMIT")
+        reader.close()
+
+        with dbmod.read_tx() as rc:
+            snap3 = led.summary(rc)
+        assert snap3["counts"] == {"batches": 2, "settled_periods": 3,
+                                   "redemptions": 1, "water_level_accounts": 1}
+        assert snap3["fee_ledger"]["reconciled"] is True
+
+        # 线性读量：追加期与赎回后，扫描行数增量 == 新增行数。
+        class _Counter:
+            def __init__(self, conn):
+                self._c, self.total = conn, 0
+
+            def execute(self, sql, params=()):
+                return _Cur(self._c.execute(sql, params), self)
+
+        class _Cur:
+            def __init__(self, cur, ctr):
+                self._c, self._ctr = cur, ctr
+
+            def fetchall(self):
+                rows = self._c.fetchall()
+                self._ctr.total += len(rows)
+                return rows
+
+            def __iter__(self):
+                for row in self._c:
+                    self._ctr.total += 1
+                    yield row
+
+        def measured_summary():
+            conn = dbmod.connect()
+            conn.execute("BEGIN DEFERRED")
+            ctr = _Counter(conn)
+            result = led.summary(ctr)
+            conn.execute("COMMIT")
+            conn.close()
+            return ctr.total, result
+
+        rows1, s1 = measured_summary()
+        b, p, r_, w = (s1["counts"]["batches"], s1["counts"]["settled_periods"],
+                       s1["counts"]["redemptions"], s1["counts"]["water_level_accounts"])
+        assert rows1 <= b + p + r_ + w + 8
+
+        with dbmod.write_tx() as wtx:
+            for i in range(50):
+                led.settle(wtx, f"PY-X{i:03d}", 130 + i)
+            led.redeem(wtx, "PY-B1", 10, 200)
+        rows2, s2 = measured_summary()
+        delta_w = s2["counts"]["water_level_accounts"] - w
+        assert rows2 - rows1 == 50 + 1 + delta_w
+    finally:
+        cfg.DB_PATH = original
