@@ -1,0 +1,805 @@
+======================================================================
+ 分批申赎 · 高水位 20% 业绩费演示  BASE=http://127.0.0.1:8000  TAG=FINAL
+ 单位约定：净值为费前每份整数分（100 = 1.00 元/份）；费额为精确分数（分）
+======================================================================
+----------------------------------------------------------------------
+GET /healthz
+{
+    "status": "ok",
+    "service": "batch-fee-ledger",
+    "db_path": "/tmp/demo-ledger.db"
+}
+----------------------------------------------------------------------
+POST /api/subscriptions
+请求: {"batch_id":"DEMO-FINAL-B1","shares":100,"nav":100}
+HTTP 200
+{
+    "receipt_type": "subscription",
+    "batch_id": "DEMO-FINAL-B1",
+    "seq": 10,
+    "shares": 100,
+    "subscription_nav": 100,
+    "initial_hwm": 100,
+    "remaining_shares": 100,
+    "unit": "净值单位：费前每份整数分（100 = 1.00 元/份）；份额为正整数",
+    "message": "批次 DEMO-FINAL-B1 已按入账序号 10 入账，申购净值 100 分/份登记为初始高水位。"
+}
+----------------------------------------------------------------------
+POST /api/subscriptions
+请求: {"batch_id":"DEMO-FINAL-B2","shares":50,"nav":100}
+HTTP 200
+{
+    "receipt_type": "subscription",
+    "batch_id": "DEMO-FINAL-B2",
+    "seq": 11,
+    "shares": 50,
+    "subscription_nav": 100,
+    "initial_hwm": 100,
+    "remaining_shares": 50,
+    "unit": "净值单位：费前每份整数分（100 = 1.00 元/份）；份额为正整数",
+    "message": "批次 DEMO-FINAL-B2 已按入账序号 11 入账，申购净值 100 分/份登记为初始高水位。"
+}
+----------------------------------------------------------------------
+POST /api/settlements
+请求: {"period":"DEMO-FINAL-P1","nav":110}
+HTTP 200
+{
+    "receipt_type": "period_settlement",
+    "period": "DEMO-FINAL-P1",
+    "seq": 12,
+    "nav": 110,
+    "unit": "净值为费前每份整数分；费额单位为分，采用精确分数",
+    "fee_rate": "超过高水位差额的 20%（即 1/5）",
+    "total_fee": {
+        "numerator": 300,
+        "denominator": 1
+    },
+    "total_fee_text": "300 分",
+    "total_fee_decimal": "300",
+    "total_fee_yuan": "3",
+    "affected_water_levels": 1,
+    "water_accounts_read": 2,
+    "levels": [
+        {
+            "hwm_before": 100,
+            "nav": 110,
+            "shares": 150,
+            "diff": 10,
+            "fee_per_share": {
+                "numerator": 2,
+                "denominator": 1
+            },
+            "fee": {
+                "numerator": 300,
+                "denominator": 1
+            }
+        }
+    ],
+    "replayed": false,
+    "message": "期号 DEMO-FINAL-P1 按入账序号 12 结费完成：本期总费 300 分；跨越并抬升 1 个水位账户（水位账读写数与同水位批数无关）。"
+}
+----------------------------------------------------------------------
+POST /api/settlements （同期同值重报，观察响应头）
+HTTP/1.1 200 OK
+x-idempotent-replay: true
+{
+    "receipt_type": "period_settlement",
+    "period": "DEMO-FINAL-P1",
+    "seq": 12,
+    "nav": 110,
+    "unit": "净值为费前每份整数分；费额单位为分，采用精确分数",
+    "fee_rate": "超过高水位差额的 20%（即 1/5）",
+    "total_fee": {
+        "numerator": 300,
+        "denominator": 1
+    },
+    "total_fee_text": "300 分",
+    "total_fee_decimal": "300",
+    "total_fee_yuan": "3",
+    "affected_water_levels": 1,
+    "water_accounts_read": 2,
+    "levels": [
+        {
+            "hwm_before": 100,
+            "nav": 110,
+            "shares": 150,
+            "diff": 10,
+            "fee_per_share": {
+                "numerator": 2,
+                "denominator": 1
+            },
+            "fee": {
+                "numerator": 300,
+                "denominator": 1
+            }
+        }
+    ],
+    "replayed": false,
+    "message": "期号 DEMO-FINAL-P1 按入账序号 12 结费完成：本期总费 300 分；跨越并抬升 1 个水位账户（水位账读写数与同水位批数无关）。"
+}
+----------------------------------------------------------------------
+POST /api/settlements
+请求: {"period":"DEMO-FINAL-P1","nav":112}
+HTTP 409
+{
+    "error": {
+        "code": "period_value_conflict",
+        "message": "期号 DEMO-FINAL-P1 已按净值 110 分结账；改报净值 112 分被整笔退回，原账照旧。",
+        "details": {
+            "period": "DEMO-FINAL-P1",
+            "existing_nav": 110,
+            "reported_nav": 112
+        }
+    }
+}
+----------------------------------------------------------------------
+POST /api/redemptions
+请求: {"batch_id":"DEMO-FINAL-B1","shares":40,"exit_nav":115}
+HTTP 200
+{
+    "receipt_type": "redemption",
+    "redemption_id": "R-000013",
+    "seq": 13,
+    "batch_id": "DEMO-FINAL-B1",
+    "redeemed_shares": 40,
+    "subscription_nav": 100,
+    "exit_nav": 115,
+    "current_hwm": 110,
+    "cumulative_fee": {
+        "numerator": 80,
+        "denominator": 1
+    },
+    "cumulative_fee_text": "80 分",
+    "cumulative_fee_decimal": "80",
+    "cumulative_fee_yuan": "0.8",
+    "gross_pnl": {
+        "numerator": 600,
+        "denominator": 1
+    },
+    "gross_pnl_text": "600 分",
+    "net_pnl": {
+        "numerator": 520,
+        "denominator": 1
+    },
+    "net_pnl_text": "520 分",
+    "net_pnl_decimal": "520",
+    "net_pnl_yuan": "5.2",
+    "remaining_shares": 60,
+    "periods_scanned": 1,
+    "fee_period_count": 1,
+    "fee_breakdown": [
+        {
+            "period": "DEMO-FINAL-P1",
+            "hwm_before": 100,
+            "nav": 110,
+            "diff": 10,
+            "fee_per_share": {
+                "numerator": 2,
+                "denominator": 1
+            },
+            "fee_for_redeemed_shares": {
+                "numerator": 80,
+                "denominator": 1
+            }
+        }
+    ],
+    "message": "赎回回执 R-000013：退出 40 份，累计费 80 分，费前损益 600 分，扣费损益 520 分；退出份额自此不再参与结费，批次剩余 60 份。"
+}
+----------------------------------------------------------------------
+POST /api/redemptions
+请求: {"batch_id":"DEMO-FINAL-B1","shares":99999,"exit_nav":115}
+HTTP 409
+{
+    "error": {
+        "code": "insufficient_remaining_shares",
+        "message": "赎回 99999 份超过批次 DEMO-FINAL-B1 剩余 60 份，整笔退回，账目不变。",
+        "details": {
+            "batch_id": "DEMO-FINAL-B1",
+            "requested_shares": 99999,
+            "remaining_shares": 60
+        }
+    }
+}
+----------------------------------------------------------------------
+POST /api/settlements
+请求: {"period":"DEMO-FINAL-P2","nav":120}
+HTTP 200
+{
+    "receipt_type": "period_settlement",
+    "period": "DEMO-FINAL-P2",
+    "seq": 14,
+    "nav": 120,
+    "unit": "净值为费前每份整数分；费额单位为分，采用精确分数",
+    "fee_rate": "超过高水位差额的 20%（即 1/5）",
+    "total_fee": {
+        "numerator": 220,
+        "denominator": 1
+    },
+    "total_fee_text": "220 分",
+    "total_fee_decimal": "220",
+    "total_fee_yuan": "2.2",
+    "affected_water_levels": 1,
+    "water_accounts_read": 2,
+    "levels": [
+        {
+            "hwm_before": 110,
+            "nav": 120,
+            "shares": 110,
+            "diff": 10,
+            "fee_per_share": {
+                "numerator": 2,
+                "denominator": 1
+            },
+            "fee": {
+                "numerator": 220,
+                "denominator": 1
+            }
+        }
+    ],
+    "replayed": false,
+    "message": "期号 DEMO-FINAL-P2 按入账序号 14 结费完成：本期总费 220 分；跨越并抬升 1 个水位账户（水位账读写数与同水位批数无关）。"
+}
+----------------------------------------------------------------------
+POST /api/redemptions
+请求: {"batch_id":"DEMO-FINAL-B1","shares":60,"exit_nav":125}
+HTTP 200
+{
+    "receipt_type": "redemption",
+    "redemption_id": "R-000015",
+    "seq": 15,
+    "batch_id": "DEMO-FINAL-B1",
+    "redeemed_shares": 60,
+    "subscription_nav": 100,
+    "exit_nav": 125,
+    "current_hwm": 120,
+    "cumulative_fee": {
+        "numerator": 240,
+        "denominator": 1
+    },
+    "cumulative_fee_text": "240 分",
+    "cumulative_fee_decimal": "240",
+    "cumulative_fee_yuan": "2.4",
+    "gross_pnl": {
+        "numerator": 1500,
+        "denominator": 1
+    },
+    "gross_pnl_text": "1500 分",
+    "net_pnl": {
+        "numerator": 1260,
+        "denominator": 1
+    },
+    "net_pnl_text": "1260 分",
+    "net_pnl_decimal": "1260",
+    "net_pnl_yuan": "12.6",
+    "remaining_shares": 0,
+    "periods_scanned": 2,
+    "fee_period_count": 2,
+    "fee_breakdown": [
+        {
+            "period": "DEMO-FINAL-P1",
+            "hwm_before": 100,
+            "nav": 110,
+            "diff": 10,
+            "fee_per_share": {
+                "numerator": 2,
+                "denominator": 1
+            },
+            "fee_for_redeemed_shares": {
+                "numerator": 120,
+                "denominator": 1
+            }
+        },
+        {
+            "period": "DEMO-FINAL-P2",
+            "hwm_before": 110,
+            "nav": 120,
+            "diff": 10,
+            "fee_per_share": {
+                "numerator": 2,
+                "denominator": 1
+            },
+            "fee_for_redeemed_shares": {
+                "numerator": 120,
+                "denominator": 1
+            }
+        }
+    ],
+    "message": "赎回回执 R-000015：退出 60 份，累计费 240 分，费前损益 1500 分，扣费损益 1260 分；退出份额自此不再参与结费，批次剩余 0 份。"
+}
+----------------------------------------------------------------------
+POST /api/subscriptions
+请求: {"batch_id":"DEMO-FINAL-B2-FRAC","shares":3,"nav":100}
+HTTP 200
+{
+    "receipt_type": "subscription",
+    "batch_id": "DEMO-FINAL-B2-FRAC",
+    "seq": 16,
+    "shares": 3,
+    "subscription_nav": 100,
+    "initial_hwm": 100,
+    "remaining_shares": 3,
+    "unit": "净值单位：费前每份整数分（100 = 1.00 元/份）；份额为正整数",
+    "message": "批次 DEMO-FINAL-B2-FRAC 已按入账序号 16 入账，申购净值 100 分/份登记为初始高水位。"
+}
+----------------------------------------------------------------------
+POST /api/settlements
+请求: {"period":"DEMO-FINAL-P3","nav":101}
+HTTP 200
+{
+    "receipt_type": "period_settlement",
+    "period": "DEMO-FINAL-P3",
+    "seq": 17,
+    "nav": 101,
+    "unit": "净值为费前每份整数分；费额单位为分，采用精确分数",
+    "fee_rate": "超过高水位差额的 20%（即 1/5）",
+    "total_fee": {
+        "numerator": 3,
+        "denominator": 5
+    },
+    "total_fee_text": "3/5 分",
+    "total_fee_decimal": "0.6",
+    "total_fee_yuan": "0.006",
+    "affected_water_levels": 1,
+    "water_accounts_read": 2,
+    "levels": [
+        {
+            "hwm_before": 100,
+            "nav": 101,
+            "shares": 3,
+            "diff": 1,
+            "fee_per_share": {
+                "numerator": 1,
+                "denominator": 5
+            },
+            "fee": {
+                "numerator": 3,
+                "denominator": 5
+            }
+        }
+    ],
+    "replayed": false,
+    "message": "期号 DEMO-FINAL-P3 按入账序号 17 结费完成：本期总费 3/5 分；跨越并抬升 1 个水位账户（水位账读写数与同水位批数无关）。"
+}
+----------------------------------------------------------------------
+POST /api/redemptions
+请求: {"batch_id":"DEMO-FINAL-B2-FRAC","shares":3,"exit_nav":101}
+HTTP 200
+{
+    "receipt_type": "redemption",
+    "redemption_id": "R-000018",
+    "seq": 18,
+    "batch_id": "DEMO-FINAL-B2-FRAC",
+    "redeemed_shares": 3,
+    "subscription_nav": 100,
+    "exit_nav": 101,
+    "current_hwm": 101,
+    "cumulative_fee": {
+        "numerator": 3,
+        "denominator": 5
+    },
+    "cumulative_fee_text": "3/5 分",
+    "cumulative_fee_decimal": "0.6",
+    "cumulative_fee_yuan": "0.006",
+    "gross_pnl": {
+        "numerator": 3,
+        "denominator": 1
+    },
+    "gross_pnl_text": "3 分",
+    "net_pnl": {
+        "numerator": 12,
+        "denominator": 5
+    },
+    "net_pnl_text": "12/5 分",
+    "net_pnl_decimal": "2.4",
+    "net_pnl_yuan": "0.024",
+    "remaining_shares": 0,
+    "periods_scanned": 1,
+    "fee_period_count": 1,
+    "fee_breakdown": [
+        {
+            "period": "DEMO-FINAL-P3",
+            "hwm_before": 100,
+            "nav": 101,
+            "diff": 1,
+            "fee_per_share": {
+                "numerator": 1,
+                "denominator": 5
+            },
+            "fee_for_redeemed_shares": {
+                "numerator": 3,
+                "denominator": 5
+            }
+        }
+    ],
+    "message": "赎回回执 R-000018：退出 3 份，累计费 3/5 分，费前损益 3 分，扣费损益 12/5 分；退出份额自此不再参与结费，批次剩余 0 份。"
+}
+----------------------------------------------------------------------
+GET /api/summary
+{
+    "unit": "金额单位：分（精确分数）；净值单位：费前每份整数分",
+    "counts": {
+        "batches": 6,
+        "settled_periods": 6,
+        "redemptions": 6,
+        "water_level_accounts": 1
+    },
+    "shares": {
+        "total_subscribed": 306,
+        "total_redeemed": 206,
+        "remaining": 100
+    },
+    "subscription_cost": {
+        "numerator": 30600,
+        "denominator": 1,
+        "text": "30600 分",
+        "decimal": "30600",
+        "yuan": "306"
+    },
+    "exit_proceeds": {
+        "numerator": 24806,
+        "denominator": 1,
+        "text": "24806 分",
+        "decimal": "24806",
+        "yuan": "248.06"
+    },
+    "realized_comparison": {
+        "gross_pnl_before_fee": {
+            "numerator": 4206,
+            "denominator": 1,
+            "text": "4206 分",
+            "decimal": "4206",
+            "yuan": "42.06"
+        },
+        "fees_on_redeemed_shares": {
+            "numerator": 3206,
+            "denominator": 5,
+            "text": "3206/5 分",
+            "decimal": "641.2",
+            "yuan": "6.412"
+        },
+        "net_pnl_after_fee": {
+            "numerator": 17824,
+            "denominator": 5,
+            "text": "17824/5 分",
+            "decimal": "3564.8",
+            "yuan": "35.648"
+        },
+        "fee_drag_vs_gross": {
+            "numerator": 3206,
+            "denominator": 5,
+            "text": "3206/5 分",
+            "decimal": "641.2",
+            "yuan": "6.412"
+        }
+    },
+    "fee_ledger": {
+        "settlement_fees_charged_total": {
+            "numerator": 5206,
+            "denominator": 5,
+            "text": "5206/5 分",
+            "decimal": "1041.2",
+            "yuan": "10.412"
+        },
+        "fees_attributed_to_redeemed": {
+            "numerator": 3206,
+            "denominator": 5,
+            "text": "3206/5 分",
+            "decimal": "641.2",
+            "yuan": "6.412"
+        },
+        "fees_accrued_on_remaining": {
+            "numerator": 400,
+            "denominator": 1,
+            "text": "400 分",
+            "decimal": "400",
+            "yuan": "4"
+        },
+        "reconciliation_diff": {
+            "numerator": 0,
+            "denominator": 1,
+            "text": "0 分",
+            "decimal": "0",
+            "yuan": "0"
+        },
+        "reconciled": true
+    },
+    "mark_to_latest_period": {
+        "latest_period_nav": 101,
+        "unrealized_gross_pnl": {
+            "numerator": 100,
+            "denominator": 1,
+            "text": "100 分",
+            "decimal": "100",
+            "yuan": "1"
+        },
+        "unrealized_net_pnl_after_accrued_fee": {
+            "numerator": -300,
+            "denominator": 1,
+            "text": "-300 分",
+            "decimal": "-300",
+            "yuan": "-3"
+        }
+    },
+    "water_levels": [
+        {
+            "hwm": 120,
+            "shares": 100
+        }
+    ],
+    "batches": [
+        {
+            "batch_id": "DEMO-SELFTEST-B1",
+            "sub_seq": 1,
+            "sub_nav": 100,
+            "initial_shares": 100,
+            "remaining_shares": 0,
+            "redeemed_shares": 100,
+            "hwm": 120,
+            "cumulative_fee_per_share": {
+                "numerator": 4,
+                "denominator": 1
+            },
+            "redeemed_fee_total": {
+                "numerator": 320,
+                "denominator": 1
+            },
+            "realized_net_pnl": {
+                "numerator": 1780,
+                "denominator": 1
+            },
+            "created_at": "2026-12-01T16:20:09.581Z"
+        },
+        {
+            "batch_id": "DEMO-SELFTEST-B2",
+            "sub_seq": 2,
+            "sub_nav": 100,
+            "initial_shares": 50,
+            "remaining_shares": 50,
+            "redeemed_shares": 0,
+            "hwm": 120,
+            "cumulative_fee_per_share": {
+                "numerator": 4,
+                "denominator": 1
+            },
+            "redeemed_fee_total": {
+                "numerator": 0,
+                "denominator": 1
+            },
+            "realized_net_pnl": {
+                "numerator": 0,
+                "denominator": 1
+            },
+            "created_at": "2026-12-01T16:20:10.870Z"
+        },
+        {
+            "batch_id": "DEMO-SELFTEST-B2-FRAC",
+            "sub_seq": 7,
+            "sub_nav": 100,
+            "initial_shares": 3,
+            "remaining_shares": 0,
+            "redeemed_shares": 3,
+            "hwm": 120,
+            "cumulative_fee_per_share": {
+                "numerator": 4,
+                "denominator": 1
+            },
+            "redeemed_fee_total": {
+                "numerator": 3,
+                "denominator": 5
+            },
+            "realized_net_pnl": {
+                "numerator": 12,
+                "denominator": 5
+            },
+            "created_at": "2026-12-01T16:20:12.251Z"
+        },
+        {
+            "batch_id": "DEMO-FINAL-B1",
+            "sub_seq": 10,
+            "sub_nav": 100,
+            "initial_shares": 100,
+            "remaining_shares": 0,
+            "redeemed_shares": 100,
+            "hwm": 120,
+            "cumulative_fee_per_share": {
+                "numerator": 4,
+                "denominator": 1
+            },
+            "redeemed_fee_total": {
+                "numerator": 320,
+                "denominator": 1
+            },
+            "realized_net_pnl": {
+                "numerator": 1780,
+                "denominator": 1
+            },
+            "created_at": "2026-12-01T16:20:40.966Z"
+        },
+        {
+            "batch_id": "DEMO-FINAL-B2",
+            "sub_seq": 11,
+            "sub_nav": 100,
+            "initial_shares": 50,
+            "remaining_shares": 50,
+            "redeemed_shares": 0,
+            "hwm": 120,
+            "cumulative_fee_per_share": {
+                "numerator": 4,
+                "denominator": 1
+            },
+            "redeemed_fee_total": {
+                "numerator": 0,
+                "denominator": 1
+            },
+            "realized_net_pnl": {
+                "numerator": 0,
+                "denominator": 1
+            },
+            "created_at": "2026-12-01T16:20:41.043Z"
+        },
+        {
+            "batch_id": "DEMO-FINAL-B2-FRAC",
+            "sub_seq": 16,
+            "sub_nav": 100,
+            "initial_shares": 3,
+            "remaining_shares": 0,
+            "redeemed_shares": 3,
+            "hwm": 101,
+            "cumulative_fee_per_share": {
+                "numerator": 1,
+                "denominator": 5
+            },
+            "redeemed_fee_total": {
+                "numerator": 3,
+                "denominator": 5
+            },
+            "realized_net_pnl": {
+                "numerator": 12,
+                "denominator": 5
+            },
+            "created_at": "2026-12-01T16:20:41.660Z"
+        }
+    ]
+}
+----------------------------------------------------------------------
+GET /api/batches
+{
+    "batches": [
+        {
+            "batch_id": "DEMO-SELFTEST-B1",
+            "sub_seq": 1,
+            "sub_nav": 100,
+            "initial_shares": 100,
+            "remaining_shares": 0,
+            "redeemed_shares": 100,
+            "hwm": 120,
+            "cumulative_fee_per_share": {
+                "numerator": 4,
+                "denominator": 1
+            },
+            "redeemed_fee_total": {
+                "numerator": 320,
+                "denominator": 1
+            },
+            "realized_net_pnl": {
+                "numerator": 1780,
+                "denominator": 1
+            },
+            "created_at": "2026-12-01T16:20:09.581Z"
+        },
+        {
+            "batch_id": "DEMO-SELFTEST-B2",
+            "sub_seq": 2,
+            "sub_nav": 100,
+            "initial_shares": 50,
+            "remaining_shares": 50,
+            "redeemed_shares": 0,
+            "hwm": 120,
+            "cumulative_fee_per_share": {
+                "numerator": 4,
+                "denominator": 1
+            },
+            "redeemed_fee_total": {
+                "numerator": 0,
+                "denominator": 1
+            },
+            "realized_net_pnl": {
+                "numerator": 0,
+                "denominator": 1
+            },
+            "created_at": "2026-12-01T16:20:10.870Z"
+        },
+        {
+            "batch_id": "DEMO-SELFTEST-B2-FRAC",
+            "sub_seq": 7,
+            "sub_nav": 100,
+            "initial_shares": 3,
+            "remaining_shares": 0,
+            "redeemed_shares": 3,
+            "hwm": 120,
+            "cumulative_fee_per_share": {
+                "numerator": 4,
+                "denominator": 1
+            },
+            "redeemed_fee_total": {
+                "numerator": 3,
+                "denominator": 5
+            },
+            "realized_net_pnl": {
+                "numerator": 12,
+                "denominator": 5
+            },
+            "created_at": "2026-12-01T16:20:12.251Z"
+        },
+        {
+            "batch_id": "DEMO-FINAL-B1",
+            "sub_seq": 10,
+            "sub_nav": 100,
+            "initial_shares": 100,
+            "remaining_shares": 0,
+            "redeemed_shares": 100,
+            "hwm": 120,
+            "cumulative_fee_per_share": {
+                "numerator": 4,
+                "denominator": 1
+            },
+            "redeemed_fee_total": {
+                "numerator": 320,
+                "denominator": 1
+            },
+            "realized_net_pnl": {
+                "numerator": 1780,
+                "denominator": 1
+            },
+            "created_at": "2026-12-01T16:20:40.966Z"
+        },
+        {
+            "batch_id": "DEMO-FINAL-B2",
+            "sub_seq": 11,
+            "sub_nav": 100,
+            "initial_shares": 50,
+            "remaining_shares": 50,
+            "redeemed_shares": 0,
+            "hwm": 120,
+            "cumulative_fee_per_share": {
+                "numerator": 4,
+                "denominator": 1
+            },
+            "redeemed_fee_total": {
+                "numerator": 0,
+                "denominator": 1
+            },
+            "realized_net_pnl": {
+                "numerator": 0,
+                "denominator": 1
+            },
+            "created_at": "2026-12-01T16:20:41.043Z"
+        },
+        {
+            "batch_id": "DEMO-FINAL-B2-FRAC",
+            "sub_seq": 16,
+            "sub_nav": 100,
+            "initial_shares": 3,
+            "remaining_shares": 0,
+            "redeemed_shares": 3,
+            "hwm": 101,
+            "cumulative_fee_per_share": {
+                "numerator": 1,
+                "denominator": 5
+            },
+            "redeemed_fee_total": {
+                "numerator": 3,
+                "denominator": 5
+            },
+            "realized_net_pnl": {
+                "numerator": 12,
+                "denominator": 5
+            },
+            "created_at": "2026-12-01T16:20:41.660Z"
+        }
+    ]
+}
+======================================================================
+ 演示完成。可在 http://127.0.0.1:8000/docs 中重复以上操作（示例已预填到 Swagger）。
+ 关键勾稽：/api/summary -> fee_ledger.reconciled 应为 true、reconciliation_diff=0
+======================================================================

@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# SQLite 账本与 WAL
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
+
+# 运行期临时输出（如需保留实测证据，见 SELFTEST_OUTPUT.txt / DEMO_OUTPUT.txt）
+/tmp/

@@ -1,0 +1,29 @@
+services:
+  ledger-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: batch-fee-ledger:1.0.0
+    container_name: batch-fee-ledger
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 账本落在命名卷，容器重建后账目保留
+      LEDGER_DB: /data/ledger.db
+    volumes:
+      - ledger-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      start_period: 8s
+      retries: 12
+
+volumes:
+  ledger-data:
+    name: batch-fee-ledger-data
